@@ -86,6 +86,9 @@ pub struct TelemetryConfig {
     pub base_uri: Url,
     #[serde(default = "default_status_interval")]
     pub status_interval: u64,
+    /// Enable per-container network accounting (default: true).
+    #[serde(default = "default_true")]
+    pub network_monitoring: bool,
     #[serde(default)]
     pub maintenance: Option<TelemetryMaintenanceConfig>,
     #[serde(default = "default_max_pending_batches")]
@@ -178,6 +181,9 @@ impl TelemetryConfig {
     }
     pub fn table_uri_container_output(&self) -> Url {
         self.table_url("container-output")
+    }
+    pub fn table_uri_container_network(&self) -> Url {
+        self.table_url("container-network")
     }
     pub fn table_uri_host_cpu(&self) -> Url {
         self.table_url("host-cpu")
@@ -685,6 +691,16 @@ base_uri = "{base_uri}"
             config.table_uri_container_output().as_str(),
             "s3://my-bucket/dispenser/container-output"
         );
+        assert_eq!(
+            config.table_uri_container_network().as_str(),
+            "s3://my-bucket/dispenser/container-network"
+        );
+    }
+
+    #[test]
+    fn test_telemetry_network_monitoring_defaults_to_true() {
+        let config = parse_telemetry_config("s3://my-bucket/dispenser");
+        assert!(config.network_monitoring);
     }
 
     #[test]

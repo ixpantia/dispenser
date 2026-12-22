@@ -10,7 +10,7 @@ dispenser operates as a daemon that runs in the background on the host server th
 
 - **Continuous Deployment**: Automatically watches your registry and updates containers when new images are published.
 - **Built-in Reverse Proxy**: Powered by [Pingora](https://github.com/cloudflare/pingora), handling SSL/TLS termination and zero-downtime reloads.
-- **Observability & Telemetry**: Native integration with **Delta Lake** to stream deployment events and container health metrics directly to S3, GCS, Azure, or local storage.
+- **Observability & Telemetry**: Native integration with **Delta Lake** to stream deployment events, container health metrics, and container network usage directly to S3, GCS, Azure, or local storage.
 - **Cron Scheduling**: Run containers on a schedule using standard cron syntax, perfect for backups and batch jobs.
 - **Declarative Configuration**: Define your entire infrastructure in simple TOML files.
 

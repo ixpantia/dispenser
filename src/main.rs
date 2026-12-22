@@ -267,5 +267,8 @@ fn init_telemetry(config: Option<&TelemetryConfig>) -> Option<TelemetryClient> {
         service.run().await;
     });
 
-    Some(TelemetryClient::new(tx))
+    Some(TelemetryClient::new(
+        tx,
+        telemetry_config.network_monitoring,
+    ))
 }

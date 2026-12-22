@@ -1,8 +1,14 @@
-use super::events::{ContainerOutputEvent, ContainerStatusEvent, DeploymentEvent, DispenserEvent};
+use super::events::{
+    ContainerNetworkEvent, ContainerOutputEvent, ContainerStatusEvent, DeploymentEvent,
+    DispenserEvent,
+};
+use super::network::{NetworkCounterSample, NetworkCounters, compute_network_delta};
 use super::types::{ContainerState, HealthStatus, TriggerType};
 use crate::service::instance::ServiceInstance;
 use log::error;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
@@ -12,14 +18,24 @@ use uuid::Uuid;
 pub struct TelemetryClient {
     tx: Sender<DispenserEvent>,
     container_output_sequence: Arc<AtomicI64>,
+    hostname: String,
+    network_enabled: bool,
+    network_counters: Arc<Mutex<HashMap<(String, String), NetworkCounters>>>,
 }
 
 impl TelemetryClient {
-    pub fn new(tx: Sender<DispenserEvent>) -> Self {
+    pub fn new(tx: Sender<DispenserEvent>, network_monitoring: bool) -> Self {
         Self {
             tx,
             container_output_sequence: Arc::new(AtomicI64::new(0)),
+            hostname: sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string()),
+            network_enabled: network_monitoring,
+            network_counters: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn wants_network(&self) -> bool {
+        self.network_enabled
     }
 
     pub fn track_deployment(
@@ -92,6 +108,71 @@ impl TelemetryClient {
         };
 
         self.send(DispenserEvent::ContainerStatus(Box::new(event)));
+    }
+
+    pub fn track_network_sample(
+        &self,
+        service: String,
+        container_id: String,
+        interface: String,
+        rx_total: u64,
+        tx_total: u64,
+        started_at: i64,
+        timestamp: i64,
+    ) {
+        if !self.network_enabled {
+            return;
+        }
+
+        let key = (container_id.clone(), interface.clone());
+        let sample = NetworkCounterSample {
+            service: service.clone(),
+            container_id: container_id.clone(),
+            interface: interface.clone(),
+            rx_total,
+            tx_total,
+            started_at,
+            timestamp,
+        };
+
+        let delta = {
+            let mut counters = self
+                .network_counters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (delta, new_counters) = compute_network_delta(counters.get(&key), &sample);
+            counters.insert(key, new_counters);
+            delta
+        };
+
+        let event = ContainerNetworkEvent {
+            timestamp,
+            hostname: self.hostname.clone(),
+            service,
+            container_id,
+            interface,
+            rx_bytes_total: rx_total,
+            tx_bytes_total: tx_total,
+            rx_bytes: delta.rx_bytes,
+            tx_bytes: delta.tx_bytes,
+            interval_seconds: delta.interval_seconds,
+        };
+
+        self.send(DispenserEvent::ContainerNetwork(Box::new(event)));
+    }
+
+    /// Removes the cached counters for every interface of a service's container.
+    /// Called when a container is removed so stale entries do not accumulate.
+    pub fn clear_network_counters(&self, service: &str) {
+        if !self.network_enabled {
+            return;
+        }
+
+        let mut counters = self
+            .network_counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        counters.retain(|_, counters| counters.service != service);
     }
 
     pub fn track_container_output(

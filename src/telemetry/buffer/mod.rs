@@ -5,6 +5,7 @@ mod host_disk;
 mod host_memory;
 pub mod json;
 mod logs;
+mod network;
 mod status;
 mod traces;
 
@@ -14,6 +15,7 @@ pub use host_cpu::HostCpuBuffer;
 pub use host_disk::HostDiskBuffer;
 pub use host_memory::HostMemoryBuffer;
 pub use logs::LogsBuffer;
+pub use network::ContainerNetworkBuffer;
 pub use status::StatusBuffer;
 pub use traces::SpansBuffer;
 

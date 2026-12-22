@@ -2,6 +2,7 @@ mod deployment;
 mod host_cpu;
 mod host_disk;
 mod host_memory;
+mod network;
 mod output;
 mod status;
 
@@ -9,6 +10,7 @@ pub use deployment::DeploymentEvent;
 pub use host_cpu::HostCpuEvent;
 pub use host_disk::HostDiskEvent;
 pub use host_memory::HostMemoryEvent;
+pub use network::ContainerNetworkEvent;
 pub use output::ContainerOutputEvent;
 pub use status::ContainerStatusEvent;
 
@@ -26,4 +28,5 @@ pub enum DispenserEvent {
     HostCpu(Box<HostCpuEvent>),
     HostMemory(Box<HostMemoryEvent>),
     HostDisk(Box<HostDiskEvent>),
+    ContainerNetwork(Box<ContainerNetworkEvent>),
 }

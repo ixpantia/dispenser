@@ -13,6 +13,8 @@ enabled = true
 [telemetry]
 enabled = true
 base_uri = "telem"
+# Record per-container network traffic (default: true)
+network_monitoring = true
 
 [[service]]
 path = "service1"
