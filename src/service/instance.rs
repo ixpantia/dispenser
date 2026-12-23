@@ -10,7 +10,8 @@ use bollard::query_parameters::{
     CreateContainerOptions, CreateContainerOptionsBuilder, CreateImageOptions,
     CreateImageOptionsBuilder, InspectContainerOptions, InspectContainerOptionsBuilder,
     LogsOptions, RemoveContainerOptions, RemoveContainerOptionsBuilder, StartContainerOptions,
-    StartContainerOptionsBuilder, StopContainerOptions, StopContainerOptionsBuilder,
+    StartContainerOptionsBuilder, StatsOptionsBuilder, StopContainerOptions,
+    StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 
@@ -27,6 +28,8 @@ use crate::service::{
     network::DEFAULT_NETWORK_NAME,
 };
 use crate::telemetry::types::{ContainerState, HealthStatus as TelemetryHealthStatus, TriggerType};
+
+const NETWORK_SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ServiceInstanceConfig {
@@ -397,6 +400,7 @@ impl ServiceInstance {
 
     pub async fn stop_container(&self) -> Result<(), ServiceConfigError> {
         log::info!("Stopping container: {}", self.config.service.name);
+        self.sample_network_before_stop().await;
         let docker = get_docker();
 
         let options: StopContainerOptions = StopContainerOptionsBuilder::new().t(10).build();
@@ -458,6 +462,9 @@ impl ServiceInstance {
                     "Container {} removed successfully",
                     self.config.service.name
                 );
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry.clear_network_counters(&self.config.service.name);
+                }
                 Ok(())
             }
             Err(bollard::errors::Error::DockerResponseServerError {
@@ -467,6 +474,9 @@ impl ServiceInstance {
                     "Container {} not found, skipping removal",
                     self.config.service.name
                 );
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry.clear_network_counters(&self.config.service.name);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -793,16 +803,23 @@ impl ServiceInstance {
                         .unwrap_or(TelemetryHealthStatus::None);
                     let exit_code = state.and_then(|s| s.exit_code).map(|c| c as i32);
                     let restart_count = info.restart_count.unwrap_or(0) as i32;
-                    let uptime_seconds = if let Some(started_at) =
-                        state.and_then(|s| s.started_at.as_ref())
-                    {
-                        match chrono::DateTime::parse_from_rfc3339(started_at) {
-                            Ok(dt) => chrono::Utc::now().signed_duration_since(dt).num_seconds(),
-                            Err(_) => 0,
-                        }
+                    let started_at_micros = state
+                        .and_then(|s| s.started_at.as_ref())
+                        .and_then(|started_at| {
+                            chrono::DateTime::parse_from_rfc3339(started_at).ok()
+                        })
+                        .map(|dt| dt.timestamp_micros())
+                        .unwrap_or(0);
+                    let uptime_seconds = if started_at_micros > 0 {
+                        let started_at = chrono::DateTime::from_timestamp_micros(started_at_micros)
+                            .unwrap_or_else(chrono::Utc::now);
+                        chrono::Utc::now()
+                            .signed_duration_since(started_at)
+                            .num_seconds()
                     } else {
                         0
                     };
+                    let is_running = state.and_then(|s| s.running).unwrap_or(false);
                     let failing_streak = state
                         .and_then(|s| s.health.as_ref())
                         .and_then(|h| h.failing_streak)
@@ -812,10 +829,11 @@ impl ServiceInstance {
                         .and_then(|h| h.log.as_ref())
                         .and_then(|logs| logs.last())
                         .and_then(|l| l.output.clone());
+                    let container_id = info.id.unwrap_or_default();
 
                     telemetry.track_status(
                         self.config.service.name.clone(),
-                        info.id.unwrap_or_default(),
+                        container_id.clone(),
                         container_state,
                         health_status,
                         exit_code,
@@ -824,6 +842,11 @@ impl ServiceInstance {
                         failing_streak,
                         last_health_output,
                     );
+
+                    if is_running {
+                        self.sample_container_network(telemetry, &container_id, started_at_micros)
+                            .await;
+                    }
                 }
                 Err(bollard::errors::Error::DockerResponseServerError {
                     status_code: 404, ..
@@ -849,6 +872,99 @@ impl ServiceInstance {
                 }
             }
         }
+    }
+
+    async fn sample_container_network(
+        &self,
+        telemetry: &crate::telemetry::TelemetryClient,
+        container_id: &str,
+        started_at: i64,
+    ) {
+        if !telemetry.wants_network() {
+            return;
+        }
+
+        let docker = get_docker();
+        let options = StatsOptionsBuilder::new()
+            .stream(false)
+            .one_shot(true)
+            .build();
+        let mut stream = docker.stats(&self.config.service.name, Some(options));
+
+        let stats = match tokio::time::timeout(NETWORK_SAMPLE_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(stats))) => stats,
+            Ok(Some(Err(e))) => {
+                log::debug!(
+                    "Failed to read network stats for {}: {}",
+                    self.config.service.name,
+                    e
+                );
+                return;
+            }
+            Ok(None) => return,
+            Err(_) => {
+                log::warn!(
+                    "Timed out sampling network stats for {}",
+                    self.config.service.name
+                );
+                return;
+            }
+        };
+
+        let networks = match stats.networks {
+            Some(networks) => networks,
+            None => return,
+        };
+
+        let timestamp = chrono::Utc::now().timestamp_micros();
+        for (interface, network) in networks {
+            telemetry.track_network_sample(
+                self.config.service.name.clone(),
+                container_id.to_string(),
+                interface,
+                network.rx_bytes.unwrap_or(0),
+                network.tx_bytes.unwrap_or(0),
+                started_at,
+                timestamp,
+            );
+        }
+    }
+
+    /// Takes a final network sample before the container is stopped.
+    async fn sample_network_before_stop(&self) {
+        let telemetry = match &self.telemetry {
+            Some(telemetry) if telemetry.wants_network() => telemetry.clone(),
+            _ => return,
+        };
+
+        let docker = get_docker();
+        let options = InspectContainerOptionsBuilder::new().build();
+        let info = match docker
+            .inspect_container(&self.config.service.name, Some(options))
+            .await
+        {
+            Ok(info) => info,
+            Err(e) => {
+                log::debug!(
+                    "Failed to inspect container {} before stopping for network telemetry: {}",
+                    self.config.service.name,
+                    e
+                );
+                return;
+            }
+        };
+
+        let container_id = info.id.unwrap_or_default();
+        let started_at = info
+            .state
+            .as_ref()
+            .and_then(|state| state.started_at.as_ref())
+            .and_then(|started_at| chrono::DateTime::parse_from_rfc3339(started_at).ok())
+            .map(|dt| dt.timestamp_micros())
+            .unwrap_or(0);
+
+        self.sample_container_network(&telemetry, &container_id, started_at)
+            .await;
     }
 
     pub async fn poll(&self, poll_images: bool, poll_status: bool, init: bool) {

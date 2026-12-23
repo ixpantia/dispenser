@@ -1,6 +1,6 @@
 # Telemetry Configuration
 
-Dispenser includes a built-in, high-performance telemetry system powered by [Delta Lake](https://delta.io/). It allows you to automatically collect deployment events, container health status, application logs/traces, and raw container output, writing them directly to data lakes (S3, GCS, Azure) or local filesystems in Parquet format.
+Dispenser includes a built-in, high-performance telemetry system powered by [Delta Lake](https://delta.io/). It allows you to automatically collect deployment events, container health status, container network usage, proxy traffic aggregates, application logs/traces, and raw container output, writing them directly to data lakes (S3, GCS, Azure) or local filesystems in Parquet format.
 
 ## Overview
 
@@ -8,11 +8,13 @@ The telemetry system runs in a dedicated, isolated thread to ensure that heavy I
 
 1.  **Deployment Tracking**: Every time a container is created, updated, or restarted, a detailed event is logged.
 2.  **Health Monitoring**: Periodically samples the status of all managed containers (CPU, memory, uptime, health checks).
-3.  **Host CPU Monitoring**: Periodically samples CPU metrics of the host machine (usage, load averages, core count).
-4.  **Host Memory Monitoring**: Periodically samples memory metrics of the host machine (RAM and swap usage).
-5.  **Application Telemetry (OTLP)**: Ingests structured logs and traces from services using standard OpenTelemetry SDKs.
-6.  **Container Output**: Captures raw `stdout` and `stderr` streams from all managed containers with sequence-guaranteed ordering.
-7.  **Delta Lake Integration**: Writes data using the Delta Lake protocol, enabling ACID transactions, scalable metadata handling, and direct compatibility with tools like Spark, Trino, Athena, and Databricks.
+3.  **Container Network Monitoring**: Periodically records cumulative and per-interval network traffic for each container interface.
+4.  **Proxy Traffic Monitoring**: Aggregates request/response body bytes and request counts by endpoint and client IP for traffic handled by the reverse proxy.
+5.  **Host CPU Monitoring**: Periodically samples CPU metrics of the host machine (usage, load averages, core count).
+6.  **Host Memory Monitoring**: Periodically samples memory metrics of the host machine (RAM and swap usage).
+7.  **Application Telemetry (OTLP)**: Ingests structured logs and traces from services using standard OpenTelemetry SDKs.
+8.  **Container Output**: Captures raw `stdout` and `stderr` streams from all managed containers with sequence-guaranteed ordering.
+9.  **Delta Lake Integration**: Writes data using the Delta Lake protocol, enabling ACID transactions, scalable metadata handling, and direct compatibility with tools like Spark, Trino, Athena, and Databricks.
 
 ## Configuration
 
@@ -24,12 +26,23 @@ Telemetry is disabled by default. To enable it, add a `[telemetry]` section to y
 [telemetry]
 enabled = true
 
-# The base URI for the Delta tables. Sub-tables (deployments, status, logs, traces, container-output) will be created under this directory.
+# The base URI for the Delta tables. Sub-tables (deployments, status, logs, traces, container-output, container-network, proxy-traffic) will be created under this directory.
 # Supported schemes: file://, s3://, gs://, az://, adls://
 base_uri = "s3://my-data-lake/dispenser"
 
 # Optional: How often to sample container status (default: 60 seconds)
 status_interval = 60
+
+# Optional: Record per-container network traffic (default: true).
+# Network samples reuse status_interval and require one Docker stats call per container.
+network_monitoring = true
+
+# Optional: Seconds between proxy traffic aggregate rows (default: 300).
+# Must be greater than 0.
+proxy_traffic_interval = 300
+
+# Optional: Include the client IP in proxy traffic rows (default: true).
+proxy_client_ip = true
 
 # Optional: Opt-in automated maintenance for Delta tables
 [telemetry.maintenance]
@@ -191,6 +204,86 @@ Captures raw `stdout` and `stderr` streams.
 | `message` | `STRING` | The raw log line. |
 | `sequence` | `LONG` | Monotonically increasing counter for perfect ordering. |
 
+### Container Network Table (`dispenser-container-network`)
+
+Records network traffic per container interface, sampled at `status_interval`. Docker only exposes cumulative byte counters per interface; this table does **not** contain remote endpoints or IP addresses. Capturing per-destination traffic would require eBPF/conntrack and is intentionally out of scope.
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `date` | `DATE` | Partition column. Derived from timestamp. |
+| `timestamp` | `TIMESTAMP (UTC)` | Exact time of the sample. |
+| `hostname` | `STRING` | Hostname of the machine. |
+| `service` | `STRING` | Service name. |
+| `container_id` | `STRING` | Docker container ID. |
+| `interface` | `STRING` | Interface reported by Docker (e.g. `eth0`, `eth1`). Not the Docker network name. |
+| `rx_bytes_total` | `LONG` | Cumulative bytes received since the container started. |
+| `tx_bytes_total` | `LONG` | Cumulative bytes transmitted since the container started. |
+| `rx_bytes` | `LONG` | Bytes received since the previous sample. |
+| `tx_bytes` | `LONG` | Bytes transmitted since the previous sample. |
+| `interval_seconds` | `LONG` | Seconds covered by the delta. |
+
+The first sample after a container starts reports the full cumulative counters. Counter resets are detected via a changed container start time or decreasing totals; in that case the delta is the new cumulative value.
+
+### Proxy Traffic Table (`dispenser-proxy-traffic`)
+
+Aggregates request and response body bytes for traffic handled by the built-in reverse proxy. Rows are emitted every `proxy_traffic_interval` seconds. Each row represents one `(service, host, endpoint, client_ip)` combination, except the residual `other` row.
+
+The top **100** combinations per service (by total bytes) are kept individually; everything else is aggregated into a single row per service with `is_other = true`. The residual row is omitted when it would be zero. The table is additive: summing every row for a service preserves the real request and byte totals. When querying Delta, the directory is `proxy-traffic`; the SQL examples below assume it is registered as `proxy_traffic`.
+
+Up to **10,000** combinations are tracked in memory per service. New combinations beyond that limit are folded into `other`, and a warning is logged at most once per service per interval.
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `date` | `DATE` | Partition column. Derived from timestamp. |
+| `timestamp` | `TIMESTAMP (UTC)` | Time the aggregate was emitted. |
+| `hostname` | `STRING` | Hostname of the machine. |
+| `service` | `STRING` | Service name. |
+| `host` | `STRING` | Configured proxy host. `NULL` for the `other` row. |
+| `endpoint` | `STRING` | Normalized request path. `NULL` for the `other` row. |
+| `client_ip` | `STRING` | Client IP. `NULL` when disabled, unavailable, or for the `other` row. |
+| `is_other` | `BOOLEAN` | `true` only for the residual aggregate row. |
+| `requests` | `LONG` | Completed proxy requests. |
+| `request_bytes` | `LONG` | Request body bytes. |
+| `response_bytes` | `LONG` | Response body bytes. |
+| `interval_seconds` | `LONG` | Seconds covered by the aggregate. |
+
+`request_bytes` and `response_bytes` only count HTTP body bytes: no headers, no TLS, and no proxy-generated responses (ACME, HTTPS redirects, or 502 without a route). Response bytes are measured before downstream compression. A long-lived connection (for example WebSocket) can contribute bytes for several intervals with `requests = 0` until it closes and the request is counted.
+
+Proxy traffic collection is enabled by `network_monitoring`. When `proxy_client_ip = false`, `client_ip` is always `NULL` and traffic is grouped by `(service, host, endpoint)`. Use `is_other` to distinguish that from the residual row.
+
+The client IP can be personal data. When `trust_forwarded_headers` is enabled, `X-Real-IP` and `X-Forwarded-For` are trusted and therefore can be spoofed by clients. Leave `trust_forwarded_headers = false` unless Dispenser sits behind a trusted proxy or load balancer.
+
+Example queries:
+
+```sql
+-- Top endpoints for a service (individual rows only, excludes the "other" residual).
+SELECT host, endpoint,
+       sum(requests) AS requests,
+       sum(request_bytes + response_bytes) AS bytes
+FROM proxy_traffic
+WHERE service = 'my-service' AND is_other = false
+GROUP BY host, endpoint
+ORDER BY bytes DESC;
+
+-- Top clients for a service (individual rows only).
+SELECT client_ip,
+       sum(requests) AS requests,
+       sum(request_bytes + response_bytes) AS bytes
+FROM proxy_traffic
+WHERE service = 'my-service' AND is_other = false AND client_ip IS NOT NULL
+GROUP BY client_ip
+ORDER BY bytes DESC;
+
+-- Percentage of traffic that fell outside the top 100 combinations.
+SELECT service,
+       sum(CASE WHEN is_other THEN request_bytes + response_bytes ELSE 0 END) * 100.0
+         / sum(request_bytes + response_bytes) AS other_percent
+FROM proxy_traffic
+GROUP BY service;
+```
+
+Do not sum this table with `container-network` or `host-network`; they measure different things and will double-count.
+
 ### Host CPU Table (`dispenser-host-cpu`)
 
 Records periodic samples of host machine CPU metrics.
@@ -248,8 +341,10 @@ Flushed batches are spooled under `.dispenser/telemetry/pending/` and drained by
 
 To prevent indefinite storage growth, Dispenser applies the following default retention policies during table creation:
 
-*   **Log Retention**: 30 days (Deployments), 7 days (Status). Delta log history is kept for time-travel queries.
-*   **Deleted Files**: 7 days (Deployments), 1 day (Status).
+*   **Log Retention**: 30 days (Deployments), 7 days (Status, Container Network, Proxy Traffic). Delta log history is kept for time-travel queries.
+*   **Deleted Files**: 7 days (Deployments), 1 day (Status), 7 days (Container Network, Proxy Traffic).
+
+> **Note:** These settings control how long Delta keeps **unreferenced data files** and transaction log history, not how long rows remain visible. Rows are not automatically deleted by age; retention only allows `VACUUM` to reclaim Parquet files that are no longer referenced after operations such as `OPTIMIZE` or file rewrites. If you need row-level expiry, implement it with `DELETE` followed by `VACUUM` in a separate maintenance job.
 
 **Automated Maintenance (`OPTIMIZE` and `VACUUM`)**
 Dispenser includes an opt-in automated maintenance task that runs periodically to keep your Delta tables optimized and to reclaim storage space from old files and improve query performance. 

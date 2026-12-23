@@ -114,11 +114,18 @@ pub struct ServicesManager {
     cancel_rx: Mutex<tokio::sync::mpsc::Receiver<()>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRoute {
+    pub addr: SocketAddrV4,
+    pub service: String,
+    pub host: String,
+}
+
 impl ServicesManager {
     pub fn proxy_enabled(&self) -> bool {
         self.inner.proxy.enabled
     }
-    pub fn resolve_route(&self, host: &str, path: &str) -> Option<SocketAddrV4> {
+    pub fn resolve_route(&self, host: &str, path: &str) -> Option<ResolvedRoute> {
         let path = if path.is_empty() { "/" } else { path };
         if let Some(routes) = self.inner.router.get(host) {
             for route in routes {
@@ -133,7 +140,12 @@ impl ServicesManager {
                 };
 
                 if is_match {
-                    return self.inner.instances[route.service_index].get_socket_addr();
+                    let instance = &self.inner.instances[route.service_index];
+                    return instance.get_socket_addr().map(|addr| ResolvedRoute {
+                        addr,
+                        service: instance.config.service.name.clone(),
+                        host: host.to_string(),
+                    });
                 }
             }
         }
@@ -958,7 +970,11 @@ mod tests {
 
         // 1. Test exact match
         assert_eq!(
-            manager.resolve_route("example.com", "/api").unwrap().ip(),
+            manager
+                .resolve_route("example.com", "/api")
+                .unwrap()
+                .addr
+                .ip(),
             &Ipv4Addr::new(172, 28, 0, 12)
         );
 
@@ -967,6 +983,7 @@ mod tests {
             manager
                 .resolve_route("example.com", "/api/v1/users")
                 .unwrap()
+                .addr
                 .ip(),
             &Ipv4Addr::new(172, 28, 0, 11)
         );
@@ -976,6 +993,7 @@ mod tests {
             manager
                 .resolve_route("example.com", "/dashboard")
                 .unwrap()
+                .addr
                 .ip(),
             &Ipv4Addr::new(172, 28, 0, 10)
         );
@@ -986,21 +1004,32 @@ mod tests {
             manager
                 .resolve_route("example.com", "/api-v2")
                 .unwrap()
+                .addr
                 .ip(),
             &Ipv4Addr::new(172, 28, 0, 10)
         );
 
         // 5. Test trailing slash behavior
         assert_eq!(
-            manager.resolve_route("example.com", "/api/").unwrap().ip(),
+            manager
+                .resolve_route("example.com", "/api/")
+                .unwrap()
+                .addr
+                .ip(),
             &Ipv4Addr::new(172, 28, 0, 12)
         );
 
         // 6. Test empty path defaults to /
         assert_eq!(
-            manager.resolve_route("example.com", "").unwrap().ip(),
+            manager.resolve_route("example.com", "").unwrap().addr.ip(),
             &Ipv4Addr::new(172, 28, 0, 10)
         );
+
+        let route = manager
+            .resolve_route("example.com", "/api/v1/users")
+            .unwrap();
+        assert_eq!(route.service, "service-1");
+        assert_eq!(route.host, "example.com");
     }
 
     #[test]

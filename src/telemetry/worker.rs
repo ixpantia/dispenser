@@ -13,8 +13,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::service::file::TelemetryConfig;
 use crate::telemetry::buffer::{
-    ContainerOutputBuffer, DeploymentsBuffer, HostCpuBuffer, HostDiskBuffer, HostMemoryBuffer,
-    LogsBuffer, SpansBuffer, StatusBuffer,
+    ContainerNetworkBuffer, ContainerOutputBuffer, DeploymentsBuffer, HostCpuBuffer,
+    HostDiskBuffer, HostMemoryBuffer, LogsBuffer, ProxyTrafficBuffer, SpansBuffer, StatusBuffer,
 };
 use crate::telemetry::events::DispenserEvent;
 use crate::telemetry::service::TableType;
@@ -103,6 +103,8 @@ pub async fn run_worker(config: TelemetryConfig, maintenance: bool) -> ExitCode 
                     ("logs", config.table_uri_logs()),
                     ("traces", config.table_uri_traces()),
                     ("container_output", config.table_uri_container_output()),
+                    ("container_network", config.table_uri_container_network()),
+                    ("proxy_traffic", config.table_uri_proxy_traffic()),
                     ("host_cpu", config.table_uri_host_cpu()),
                     ("host_disk", config.table_uri_host_disk()),
                     ("host_memory", config.table_uri_host_memory()),
@@ -208,6 +210,8 @@ async fn process_batch(
             "logs.jsonl" => TableType::Logs,
             "traces.jsonl" => TableType::Traces,
             "container-output.jsonl" => TableType::ContainerOutput,
+            "container-network.jsonl" => TableType::ContainerNetwork,
+            "proxy-traffic.jsonl" => TableType::ProxyTraffic,
             "host-cpu.jsonl" => TableType::HostCpu,
             "host-disk.jsonl" => TableType::HostDisk,
             "host-memory.jsonl" => TableType::HostMemory,
@@ -223,6 +227,8 @@ async fn process_batch(
             TableType::Logs => config.table_uri_logs(),
             TableType::Traces => config.table_uri_traces(),
             TableType::ContainerOutput => config.table_uri_container_output(),
+            TableType::ContainerNetwork => config.table_uri_container_network(),
+            TableType::ProxyTraffic => config.table_uri_proxy_traffic(),
             TableType::HostCpu => config.table_uri_host_cpu(),
             TableType::HostDisk => config.table_uri_host_disk(),
             TableType::HostMemory => config.table_uri_host_memory(),
@@ -313,6 +319,32 @@ async fn process_file(
             let mut buffer = ContainerOutputBuffer::new(100);
             for line in content.lines() {
                 if let Ok(DispenserEvent::ContainerOutput(e)) = serde_json::from_str(line) {
+                    buffer.push(&e);
+                    count += 1;
+                }
+            }
+            if !buffer.is_empty() {
+                let batch = buffer.into_record_batch()?;
+                write_to_delta(table_uri, batch, session_state).await?;
+            }
+        }
+        TableType::ContainerNetwork => {
+            let mut buffer = ContainerNetworkBuffer::new(100);
+            for line in content.lines() {
+                if let Ok(DispenserEvent::ContainerNetwork(e)) = serde_json::from_str(line) {
+                    buffer.push(&e);
+                    count += 1;
+                }
+            }
+            if !buffer.is_empty() {
+                let batch = buffer.into_record_batch()?;
+                write_to_delta(table_uri, batch, session_state).await?;
+            }
+        }
+        TableType::ProxyTraffic => {
+            let mut buffer = ProxyTrafficBuffer::new(100);
+            for line in content.lines() {
+                if let Ok(DispenserEvent::ProxyTraffic(e)) = serde_json::from_str(line) {
                     buffer.push(&e);
                     count += 1;
                 }

@@ -171,7 +171,8 @@ async fn main() -> ExitCode {
                 std::thread::spawn({
                     let manager = current_manager.clone();
                     let signals = proxy_signals.clone();
-                    move || run_proxy(manager, signals)
+                    let telemetry = telemetry_client.clone();
+                    move || run_proxy(manager, signals, telemetry)
                 });
 
                 // Handover: Signal the previous proxy (dummy or old generation) to gracefully upgrade
@@ -262,10 +263,24 @@ fn init_telemetry(config: Option<&TelemetryConfig>) -> Option<TelemetryClient> {
     crate::telemetry::spawn_disk_monitor(tx_disk, disk_interval);
 
     // Telemetry Service runs on the main tokio runtime
+    let client = TelemetryClient::new(
+        tx.clone(),
+        telemetry_config.network_monitoring,
+        telemetry_config.proxy_client_ip,
+    );
+
     tokio::spawn(async move {
         let service = TelemetryService::new(config, rx).await;
         service.run().await;
     });
 
-    Some(TelemetryClient::new(tx))
+    if telemetry_config.network_monitoring {
+        crate::telemetry::proxy_traffic::spawn_proxy_traffic_reporter(
+            tx,
+            client.clone(),
+            telemetry_config.proxy_traffic_interval,
+        );
+    }
+
+    Some(client)
 }

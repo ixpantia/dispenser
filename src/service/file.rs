@@ -86,6 +86,15 @@ pub struct TelemetryConfig {
     pub base_uri: Url,
     #[serde(default = "default_status_interval")]
     pub status_interval: u64,
+    /// Enable per-container network accounting (default: true).
+    #[serde(default = "default_true")]
+    pub network_monitoring: bool,
+    /// Seconds between proxy traffic aggregate flushes (default: 300).
+    #[serde(default = "default_proxy_traffic_interval")]
+    pub proxy_traffic_interval: u64,
+    /// Record the client IP in proxy traffic telemetry (default: true).
+    #[serde(default = "default_true")]
+    pub proxy_client_ip: bool,
     #[serde(default)]
     pub maintenance: Option<TelemetryMaintenanceConfig>,
     #[serde(default = "default_max_pending_batches")]
@@ -179,6 +188,12 @@ impl TelemetryConfig {
     pub fn table_uri_container_output(&self) -> Url {
         self.table_url("container-output")
     }
+    pub fn table_uri_container_network(&self) -> Url {
+        self.table_url("container-network")
+    }
+    pub fn table_uri_proxy_traffic(&self) -> Url {
+        self.table_url("proxy-traffic")
+    }
     pub fn table_uri_host_cpu(&self) -> Url {
         self.table_url("host-cpu")
     }
@@ -188,10 +203,23 @@ impl TelemetryConfig {
     pub fn table_uri_host_memory(&self) -> Url {
         self.table_url("host-memory")
     }
+
+    pub fn validate(&self) -> Result<(), ServiceConfigError> {
+        if self.proxy_traffic_interval == 0 {
+            return Err(ServiceConfigError::Config(
+                "telemetry.proxy_traffic_interval must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_status_interval() -> u64 {
     60
+}
+
+fn default_proxy_traffic_interval() -> u64 {
+    300
 }
 
 fn default_max_pending_batches() -> u32 {
@@ -220,7 +248,11 @@ impl EntrypointFile {
             render_template(&config, vars).map_err(|e| ServiceConfigError::Template((path, e)))?;
 
         // Parse the rendered config as TOML
-        Ok(toml::from_str(&rendered_config)?)
+        let entrypoint: Self = toml::from_str(&rendered_config)?;
+        if let Some(telemetry) = &entrypoint.telemetry {
+            telemetry.validate()?;
+        }
+        Ok(entrypoint)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -685,6 +717,41 @@ base_uri = "{base_uri}"
             config.table_uri_container_output().as_str(),
             "s3://my-bucket/dispenser/container-output"
         );
+        assert_eq!(
+            config.table_uri_container_network().as_str(),
+            "s3://my-bucket/dispenser/container-network"
+        );
+        assert_eq!(
+            config.table_uri_proxy_traffic().as_str(),
+            "s3://my-bucket/dispenser/proxy-traffic"
+        );
+    }
+
+    #[test]
+    fn test_telemetry_proxy_traffic_defaults() {
+        let config = parse_telemetry_config("s3://my-bucket/dispenser");
+        assert_eq!(config.proxy_traffic_interval, 300);
+        assert!(config.proxy_client_ip);
+    }
+
+    #[test]
+    fn test_telemetry_proxy_traffic_interval_rejects_zero() {
+        let config: TelemetryConfig = toml::from_str(
+            r#"
+enabled = true
+base_uri = "s3://my-bucket/dispenser"
+proxy_traffic_interval = 0
+"#,
+        )
+        .expect("Failed to parse TelemetryConfig");
+
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_telemetry_network_monitoring_defaults_to_true() {
+        let config = parse_telemetry_config("s3://my-bucket/dispenser");
+        assert!(config.network_monitoring);
     }
 
     #[test]
