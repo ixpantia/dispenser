@@ -2,7 +2,7 @@ use super::events::DispenserEvent;
 use super::schema::{
     create_container_network_table, create_container_output_table, create_deployments_table,
     create_host_cpu_table, create_host_disk_table, create_host_memory_table, create_logs_table,
-    create_status_table, create_traces_table,
+    create_proxy_traffic_table, create_status_table, create_traces_table,
 };
 use crate::service::file::TelemetryConfig;
 use log::{debug, error, info, warn};
@@ -42,6 +42,7 @@ struct TelemetryWriters {
     traces: Mutex<Option<BufWriter<File>>>,
     container_output: Mutex<Option<BufWriter<File>>>,
     container_network: Mutex<Option<BufWriter<File>>>,
+    proxy_traffic: Mutex<Option<BufWriter<File>>>,
     host_cpu: Mutex<Option<BufWriter<File>>>,
     host_disk: Mutex<Option<BufWriter<File>>>,
     host_memory: Mutex<Option<BufWriter<File>>>,
@@ -56,13 +57,14 @@ impl TelemetryWriters {
             traces: Mutex::new(None),
             container_output: Mutex::new(None),
             container_network: Mutex::new(None),
+            proxy_traffic: Mutex::new(None),
             host_cpu: Mutex::new(None),
             host_disk: Mutex::new(None),
             host_memory: Mutex::new(None),
         }
     }
 
-    fn all(&self) -> [&Mutex<Option<BufWriter<File>>>; 9] {
+    fn all(&self) -> [&Mutex<Option<BufWriter<File>>>; 10] {
         [
             &self.deployments,
             &self.status,
@@ -70,6 +72,7 @@ impl TelemetryWriters {
             &self.traces,
             &self.container_output,
             &self.container_network,
+            &self.proxy_traffic,
             &self.host_cpu,
             &self.host_disk,
             &self.host_memory,
@@ -176,6 +179,9 @@ impl TelemetryService {
         {
             error!("Failed to initialize container network table: {}", e);
         }
+        if let Err(e) = create_proxy_traffic_table(&self.config.table_uri_proxy_traffic()).await {
+            error!("Failed to initialize proxy traffic table: {}", e);
+        }
         if let Err(e) = create_host_cpu_table(&self.config.table_uri_host_cpu()).await {
             error!("Failed to initialize host CPU table: {}", e);
         }
@@ -230,6 +236,7 @@ impl TelemetryService {
             DispenserEvent::ContainerNetwork(_) => {
                 (&self.writers.container_network, "container-network.jsonl")
             }
+            DispenserEvent::ProxyTraffic(_) => (&self.writers.proxy_traffic, "proxy-traffic.jsonl"),
             DispenserEvent::HostCpu(_) => (&self.writers.host_cpu, "host-cpu.jsonl"),
             DispenserEvent::HostDisk(_) => (&self.writers.host_disk, "host-disk.jsonl"),
             DispenserEvent::HostMemory(_) => (&self.writers.host_memory, "host-memory.jsonl"),
@@ -542,6 +549,7 @@ pub enum EventType {
     Traces,
     ContainerOutput,
     ContainerNetwork,
+    ProxyTraffic,
     HostCpu,
     HostDisk,
     HostMemory,

@@ -6,6 +6,7 @@ mod host_memory;
 pub mod json;
 mod logs;
 mod network;
+mod proxy_traffic;
 mod status;
 mod traces;
 
@@ -16,6 +17,7 @@ pub use host_disk::HostDiskBuffer;
 pub use host_memory::HostMemoryBuffer;
 pub use logs::LogsBuffer;
 pub use network::ContainerNetworkBuffer;
+pub use proxy_traffic::ProxyTrafficBuffer;
 pub use status::StatusBuffer;
 pub use traces::SpansBuffer;
 

@@ -1,14 +1,16 @@
 use super::events::{
     ContainerNetworkEvent, ContainerOutputEvent, ContainerStatusEvent, DeploymentEvent,
-    DispenserEvent,
+    DispenserEvent, ProxyTrafficEvent,
 };
 use super::network::{NetworkCounterSample, NetworkCounters, compute_network_delta};
+use super::proxy_traffic::{ProxyCounters, ProxyKey, ProxyTrafficState};
 use super::types::{ContainerState, HealthStatus, TriggerType};
 use crate::service::instance::ServiceInstance;
-use log::error;
+use log::{error, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
@@ -21,21 +23,33 @@ pub struct TelemetryClient {
     hostname: String,
     network_enabled: bool,
     network_counters: Arc<Mutex<HashMap<(String, String), NetworkCounters>>>,
+    proxy_client_ip: bool,
+    proxy_traffic: Arc<RwLock<ProxyTrafficState>>,
 }
 
 impl TelemetryClient {
-    pub fn new(tx: Sender<DispenserEvent>, network_monitoring: bool) -> Self {
+    pub fn new(
+        tx: Sender<DispenserEvent>,
+        network_monitoring: bool,
+        proxy_client_ip: bool,
+    ) -> Self {
         Self {
             tx,
             container_output_sequence: Arc::new(AtomicI64::new(0)),
             hostname: sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string()),
             network_enabled: network_monitoring,
             network_counters: Arc::new(Mutex::new(HashMap::new())),
+            proxy_client_ip,
+            proxy_traffic: Arc::new(RwLock::new(ProxyTrafficState::default())),
         }
     }
 
     pub fn wants_network(&self) -> bool {
         self.network_enabled
+    }
+
+    pub fn proxy_client_ip_enabled(&self) -> bool {
+        self.proxy_client_ip
     }
 
     pub fn track_deployment(
@@ -173,6 +187,67 @@ impl TelemetryClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         counters.retain(|_, counters| counters.service != service);
+    }
+
+    pub fn proxy_counters(
+        &self,
+        service: String,
+        host: String,
+        endpoint: String,
+        client_ip: Option<String>,
+    ) -> Option<Arc<ProxyCounters>> {
+        if !self.network_enabled {
+            return None;
+        }
+
+        let client_ip = self.proxy_client_ip.then_some(client_ip).flatten();
+        let key = ProxyKey {
+            host,
+            endpoint,
+            client_ip,
+        };
+
+        let existing = {
+            let state = self.proxy_traffic.read().unwrap_or_else(|e| e.into_inner());
+            state.get_existing(&service, &key)
+        };
+
+        let (counters, first_warning) = match existing {
+            Some(result) => result,
+            None => {
+                let mut state = self
+                    .proxy_traffic
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.get_or_create(&service, key)
+            }
+        };
+
+        if first_warning {
+            warn!(
+                "Proxy traffic key limit reached for service '{}'; new keys will be aggregated as other",
+                service
+            );
+        }
+
+        Some(counters)
+    }
+
+    pub fn drain_proxy_traffic(
+        &self,
+        top_n: usize,
+        interval_seconds: i64,
+    ) -> Vec<ProxyTrafficEvent> {
+        if !self.network_enabled {
+            return Vec::new();
+        }
+
+        let timestamp = chrono::Utc::now().timestamp_micros();
+        let mut state = self
+            .proxy_traffic
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        state.drain(&self.hostname, timestamp, interval_seconds, top_n)
     }
 
     pub fn track_container_output(

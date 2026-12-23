@@ -5,6 +5,7 @@ mod host_disk;
 mod host_memory;
 mod logs;
 mod network;
+mod proxy_traffic;
 mod status;
 mod traces;
 
@@ -15,5 +16,6 @@ pub use host_disk::*;
 pub use host_memory::*;
 pub use logs::*;
 pub use network::*;
+pub use proxy_traffic::*;
 pub use status::*;
 pub use traces::*;

@@ -6,6 +6,7 @@ pub mod host_disk;
 pub mod host_memory;
 pub mod ingestion;
 pub mod network;
+pub mod proxy_traffic;
 pub mod schema;
 pub mod service;
 pub mod types;

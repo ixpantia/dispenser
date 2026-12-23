@@ -15,6 +15,10 @@ enabled = true
 base_uri = "telem"
 # Record per-container network traffic (default: true)
 network_monitoring = true
+# Aggregate proxy traffic every 5 minutes (default: 300)
+proxy_traffic_interval = 300
+# Include client IPs in proxy traffic rows (default: true)
+proxy_client_ip = true
 
 [[service]]
 path = "service1"
